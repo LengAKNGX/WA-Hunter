@@ -9,10 +9,7 @@ using namespace std;
 // Close every day at the earliest position where its maximum is strictly
 // greater than the previous day's maximum. This makes the current maximum as
 // small as possible and leaves the longest possible suffix for later days.
-int main() {
-    ios::sync_with_stdio(false);
-    cin.tie(nullptr);
-
+void solve() {
     int n;
     cin >> n;
     vector<int> difficulty(n);
@@ -32,5 +29,13 @@ int main() {
     }
 
     cout << days << '\n';
+}
+
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+    int t;
+    cin >> t;
+    while (t--) solve();
     return 0;
 }

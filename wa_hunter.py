@@ -28,16 +28,20 @@ class HuntStats:
     """Small, deterministic telemetry used to explain what a hunt actually covered."""
 
     cases: int = 0
+    groups: int = 0
     total_elements: int = 0
+    max_t: int = 0
     max_n: int = 0
     strategy_counts: dict[str, int] = field(default_factory=dict)
     solution_non_ok: int = 0
     brute_non_ok: int = 0
 
-    def record(self, strategy: str, values: list[int], sol: RunResult, brute: RunResult) -> None:
+    def record(self, strategy: str, cases: list[list[int]], sol: RunResult, brute: RunResult) -> None:
         self.cases += 1
-        self.total_elements += len(values)
-        self.max_n = max(self.max_n, len(values))
+        self.groups += len(cases)
+        self.total_elements += sum(map(len, cases))
+        self.max_t = max(self.max_t, len(cases))
+        self.max_n = max(self.max_n, *(map(len, cases)))
         self.strategy_counts[strategy] = self.strategy_counts.get(strategy, 0) + 1
         self.solution_non_ok += sol.status != "ok"
         self.brute_non_ok += brute.status != "ok"
@@ -48,12 +52,14 @@ def coverage_markdown(stats: HuntStats, elapsed_ms: float) -> str:
         f"| {name} | {stats.strategy_counts.get(name, 0)} |"
         for name in ArrayGenerator.STRATEGIES
     )
-    average_n = stats.total_elements / stats.cases if stats.cases else 0
+    average_input_size = stats.total_elements / stats.cases if stats.cases else 0
     return f"""## Test coverage
 
-- Executed cases: {stats.cases}
+- Executed generated inputs: {stats.cases}
+- Test groups: {stats.groups}
 - Generated elements: {stats.total_elements}
-- Average / maximum n: {average_n:.1f} / {stats.max_n}
+- Average elements per input: {average_input_size:.1f}
+- Maximum t / group n: {stats.max_t} / {stats.max_n}
 - Total hunt time: {elapsed_ms:.2f} ms
 - Non-OK runs: solution {stats.solution_non_ok}, brute {stats.brute_non_ok}
 
@@ -79,6 +85,10 @@ def load_config(path: Path) -> dict:
         "report": "report.md",
         "counterexample": "counterexample.txt",
         "progress_interval": 25,
+        "input_format": "single_array",
+        "min_t": 1,
+        "max_t": 1,
+        "max_total_n": 100000,
     }
     defaults.update(cfg)
     if defaults["min_n"] < 1 or defaults["max_n"] < defaults["min_n"]:
@@ -87,6 +97,14 @@ def load_config(path: Path) -> dict:
         raise ValueError("Require min_value <= max_value")
     if defaults["progress_interval"] < 1:
         raise ValueError("Require progress_interval >= 1")
+    if defaults["input_format"] not in ("single_array", "multi_array"):
+        raise ValueError("Require input_format to be single_array or multi_array")
+    if defaults["input_format"] == "single_array":
+        defaults["min_t"] = defaults["max_t"] = 1
+    if defaults["min_t"] < 1 or defaults["max_t"] < defaults["min_t"]:
+        raise ValueError("Require 1 <= min_t <= max_t")
+    if defaults["max_t"] * defaults["max_n"] > defaults["max_total_n"]:
+        raise ValueError("Require max_t * max_n <= max_total_n")
     return defaults
 
 
@@ -101,11 +119,22 @@ def encode_case(values: list[int]) -> str:
     return f"{len(values)}\n{' '.join(map(str, values))}\n"
 
 
-def run_program(executable: Path, values: list[int], timeout: float) -> RunResult:
+def encode_input(cases: list[list[int]], input_format: str) -> str:
+    if not cases or any(not values for values in cases):
+        raise ValueError("Every input must contain at least one non-empty array")
+    if input_format == "single_array":
+        if len(cases) != 1:
+            raise ValueError("single_array input requires exactly one test case")
+        return encode_case(cases[0])
+    return str(len(cases)) + "\n" + "".join(encode_case(values) for values in cases)
+
+
+def run_program(executable: Path, cases: list[list[int]], timeout: float,
+                input_format: str = "single_array") -> RunResult:
     start = time.perf_counter()
     try:
         result = subprocess.run(
-            [str(executable.resolve())], input=encode_case(values), capture_output=True,
+            [str(executable.resolve())], input=encode_input(cases, input_format), capture_output=True,
             text=True, timeout=timeout,
         )
         status = "ok" if result.returncode == 0 else f"runtime_error({result.returncode})"
@@ -148,6 +177,14 @@ class ArrayGenerator:
                 self.STRATEGIES, weights=[self.weights[x] for x in self.STRATEGIES], k=1
             )[0]
         return strategy, self._make(strategy)
+
+    def next_batch(self) -> tuple[str, list[list[int]]]:
+        strategy, first = self.next_case()
+        t = self.rng.randint(self.cfg["min_t"], self.cfg["max_t"])
+        cases = [first]
+        while len(cases) < t:
+            cases.append(self._make(strategy))
+        return strategy, cases
 
     def feedback(self, strategy: str, interesting: bool) -> None:
         # Agent feedback: favor strategies producing a failure or unusual execution status.
@@ -229,11 +266,48 @@ def minimize(values: list[int], predicate, min_value: int | None = None,
     return current, checks
 
 
+def minimize_batch(cases: list[list[int]], predicate, min_value: int | None = None,
+                   max_value: int | None = None) -> tuple[list[list[int]], int]:
+    """Minimize a multi-test input, first by test groups and then within groups."""
+    current = [values[:] for values in cases]
+    checks = 0
+    granularity = 2
+    while len(current) >= 2:
+        chunk = max(1, (len(current) + granularity - 1) // granularity)
+        reduced = False
+        for start in range(0, len(current), chunk):
+            candidate = current[:start] + current[start + chunk:]
+            if not candidate:
+                continue
+            checks += 1
+            if predicate(candidate):
+                current, reduced = candidate, True
+                granularity = max(2, granularity - 1)
+                break
+        if not reduced:
+            if granularity >= len(current):
+                break
+            granularity = min(len(current), granularity * 2)
+
+    for index in range(len(current)):
+        def group_fails(values: list[int], index: int = index) -> bool:
+            candidate = [group[:] for group in current]
+            candidate[index] = values
+            return predicate(candidate)
+
+        minimized, group_checks = minimize(
+            current[index], group_fails, min_value, max_value
+        )
+        current[index] = minimized
+        checks += group_checks
+    return current, checks
+
+
 def fenced(text: str) -> str:
     return text if text else "(empty)"
 
 
-def write_report(path: Path, original: list[int], minimized: list[int], strategy: str,
+def write_report(path: Path, original: list[list[int]], minimized: list[list[int]], strategy: str,
                  iteration: int, sol: RunResult, brute: RunResult, checks: int, cfg: dict,
                  stats: HuntStats, elapsed_ms: float) -> None:
     content = f"""# WA Hunter Report
@@ -241,12 +315,13 @@ def write_report(path: Path, original: list[int], minimized: list[int], strategy
 ## Result
 
 Counterexample found on iteration **{iteration}** using strategy **{strategy}**.
-The original case had {len(original)} element(s); minimization reduced it to {len(minimized)}.
+The original input had {len(original)} test group(s) and {sum(map(len, original))} element(s);
+minimization reduced it to {len(minimized)} group(s) and {sum(map(len, minimized))} element(s).
 
 ## Minimized counterexample
 
 ```text
-{encode_case(minimized).rstrip()}
+{encode_input(minimized, cfg['input_format']).rstrip()}
 ```
 
 ## Program behavior
@@ -287,6 +362,8 @@ proof of correctness**.
 
 - Random seed: {cfg['seed']}
 - Requested run budget: {cfg['iterations']} iterations
+- Input format: {cfg['input_format']}
+- t range: [{cfg['min_t']}, {cfg['max_t']}]
 - n range: [{cfg['min_n']}, {cfg['max_n']}]
 - value range: [{cfg['min_value']}, {cfg['max_value']}]
 
@@ -319,38 +396,44 @@ def main() -> int:
     del rng  # generator owns the deterministic random stream
     stats, hunt_start = HuntStats(), time.perf_counter()
     for iteration in range(1, cfg["iterations"] + 1):
-        strategy, values = generator.next_case()
-        sol = run_program(solution_exe, values, cfg["timeout_seconds"])
-        brute = run_program(brute_exe, values, cfg["timeout_seconds"])
-        stats.record(strategy, values, sol, brute)
+        strategy, cases = generator.next_batch()
+        sol = run_program(solution_exe, cases, cfg["timeout_seconds"], cfg["input_format"])
+        brute = run_program(brute_exe, cases, cfg["timeout_seconds"], cfg["input_format"])
+        stats.record(strategy, cases, sol, brute)
         failed = differs(sol, brute)
         generator.feedback(strategy, failed or sol.status != "ok" or brute.status != "ok")
         if should_log_iteration(iteration, failed, cfg["progress_interval"]):
             print(
                 f"[agent] iteration={iteration} strategy={strategy} "
-                f"n={len(values)} result={'DIFF' if failed else 'same'}"
+                f"t={len(cases)} total_n={sum(map(len, cases))} "
+                f"result={'DIFF' if failed else 'same'}"
             )
         if not failed:
             continue
 
-        def still_fails(candidate: list[int]) -> bool:
-            return differs(run_program(solution_exe, candidate, cfg["timeout_seconds"]),
-                           run_program(brute_exe, candidate, cfg["timeout_seconds"]))
+        def still_fails(candidate: list[list[int]]) -> bool:
+            return differs(
+                run_program(solution_exe, candidate, cfg["timeout_seconds"], cfg["input_format"]),
+                run_program(brute_exe, candidate, cfg["timeout_seconds"], cfg["input_format"]),
+            )
 
-        minimized, checks = minimize(
-            values, still_fails, cfg["min_value"], cfg["max_value"]
+        minimized, checks = minimize_batch(
+            cases, still_fails, cfg["min_value"], cfg["max_value"]
         )
-        final_sol = run_program(solution_exe, minimized, cfg["timeout_seconds"])
-        final_brute = run_program(brute_exe, minimized, cfg["timeout_seconds"])
+        final_sol = run_program(solution_exe, minimized, cfg["timeout_seconds"], cfg["input_format"])
+        final_brute = run_program(brute_exe, minimized, cfg["timeout_seconds"], cfg["input_format"])
         counterexample = root / cfg["counterexample"]
         report = root / cfg["report"]
-        counterexample.write_text(encode_case(minimized), encoding="utf-8")
+        counterexample.write_text(encode_input(minimized, cfg["input_format"]), encoding="utf-8")
         elapsed_ms = (time.perf_counter() - hunt_start) * 1000
         write_report(
-            report, values, minimized, strategy, iteration, final_sol, final_brute,
+            report, cases, minimized, strategy, iteration, final_sol, final_brute,
             checks, cfg, stats, elapsed_ms,
         )
-        print(f"[agent] minimized {len(values)} -> {len(minimized)} elements ({checks} checks)")
+        print(
+            f"[agent] minimized {len(cases)} groups/{sum(map(len, cases))} elements -> "
+            f"{len(minimized)} groups/{sum(map(len, minimized))} elements ({checks} checks)"
+        )
         print(f"[agent] saved {counterexample} and {report}")
         return 1
 

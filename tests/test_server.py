@@ -56,15 +56,31 @@ class OracleValidationTests(unittest.TestCase):
         self.assertEqual(app.MAX_TEST_N, 100000)
         self.assertEqual(app.bounded_iterations(100, 100000), 10)
         self.assertEqual(app.bounded_iterations(100, 10000), 100)
+        self.assertEqual(app.bounded_iterations(100, 10000, 10), 10)
+
+    def test_batch_text_encodes_t_and_each_array(self):
+        self.assertEqual(
+            app.batch_text([[1, 2], [3]], "multi_array"),
+            "2\n2\n1 2\n1\n3\n",
+        )
+
+    def test_server_batch_minimize_removes_irrelevant_groups(self):
+        result, checks = app.minimize_batch(
+            [[8], [7, -99], [6]],
+            lambda cases: any(x < 0 for group in cases for x in group),
+            -100, 100,
+        )
+        self.assertEqual(result, [[-1]])
+        self.assertGreater(checks, 0)
 
     def test_rejects_ai_range_expansion(self):
         data = {
             "supported": True,
             "brute_cpp": "#include <iostream>\nint main(){return 0;}",
-            "min_n": 1, "max_n": 12,
+            "min_t": 1, "max_t": 2, "min_n": 1, "max_n": 12,
             "min_value": 1, "max_value": 2000000,
         }
-        allowed = {"min_n": 1, "max_n": 10000, "min_value": 1, "max_value": 20000}
+        allowed = {"min_t": 1, "max_t": 10, "min_n": 1, "max_n": 10000, "min_value": 1, "max_value": 20000}
         with self.assertRaisesRegex(RuntimeError, "擅自扩大"):
             app.validate_oracle(data, allowed)
 
@@ -72,10 +88,10 @@ class OracleValidationTests(unittest.TestCase):
         data = {
             "supported": True,
             "brute_cpp": "#include <iostream>\nint main(){return 0;}",
-            "min_n": 1, "max_n": 12,
+            "min_t": 1, "max_t": 2, "min_n": 1, "max_n": 12,
             "min_value": 1, "max_value": 20000,
         }
-        allowed = {"min_n": 1, "max_n": 10000, "min_value": 1, "max_value": 20000}
+        allowed = {"min_t": 1, "max_t": 10, "min_n": 1, "max_n": 10000, "min_value": 1, "max_value": 20000}
         self.assertEqual(app.validate_oracle(data, allowed)["max_value"], 20000)
 
 
