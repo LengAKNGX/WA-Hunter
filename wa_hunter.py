@@ -85,6 +85,7 @@ def load_config(path: Path) -> dict:
         "report": "report.md",
         "counterexample": "counterexample.txt",
         "progress_interval": 25,
+        "confirmation_runs": 2,
         "input_format": "single_array",
         "min_t": 1,
         "max_t": 1,
@@ -97,6 +98,8 @@ def load_config(path: Path) -> dict:
         raise ValueError("Require min_value <= max_value")
     if defaults["progress_interval"] < 1:
         raise ValueError("Require progress_interval >= 1")
+    if not 1 <= defaults["confirmation_runs"] <= 5:
+        raise ValueError("Require 1 <= confirmation_runs <= 5")
     if defaults["input_format"] not in ("single_array", "multi_array"):
         raise ValueError("Require input_format to be single_array or multi_array")
     if defaults["input_format"] == "single_array":
@@ -147,8 +150,37 @@ def run_program(executable: Path, cases: list[list[int]], timeout: float,
                          (time.perf_counter() - start) * 1000)
 
 
-def differs(a: RunResult, b: RunResult) -> bool:
-    return a.status != b.status or a.output.split() != b.output.split()
+def comparison_outcome(solution: RunResult, oracle: RunResult) -> str:
+    """Classify evidence without treating an unhealthy oracle as a counterexample."""
+    if oracle.status != "ok":
+        return "oracle_failure"
+    if solution.status != "ok":
+        return "candidate_failure"
+    if solution.output.split() != oracle.output.split():
+        return "output_mismatch"
+    return "same"
+
+
+def differs(solution: RunResult, oracle: RunResult) -> bool:
+    return comparison_outcome(solution, oracle) in ("candidate_failure", "output_mismatch")
+
+
+def result_signature(solution: RunResult, oracle: RunResult) -> tuple:
+    return (solution.status, tuple(solution.output.split()),
+            oracle.status, tuple(oracle.output.split()))
+
+
+def confirmed_difference(run_pair, attempts: int, initial=None) -> bool:
+    """Require the same valid discrepancy on every confirmation run."""
+    solution, oracle = initial if initial is not None else run_pair()
+    if not differs(solution, oracle):
+        return False
+    expected = result_signature(solution, oracle)
+    for _ in range(1, attempts):
+        solution, oracle = run_pair()
+        if not differs(solution, oracle) or result_signature(solution, oracle) != expected:
+            return False
+    return True
 
 
 def should_log_iteration(iteration: int, failed: bool, progress_interval: int) -> bool:
@@ -400,7 +432,19 @@ def main() -> int:
         sol = run_program(solution_exe, cases, cfg["timeout_seconds"], cfg["input_format"])
         brute = run_program(brute_exe, cases, cfg["timeout_seconds"], cfg["input_format"])
         stats.record(strategy, cases, sol, brute)
-        failed = differs(sol, brute)
+        outcome = comparison_outcome(sol, brute)
+        if outcome == "oracle_failure":
+            raise RuntimeError(
+                f"Oracle failed on iteration {iteration}: {brute.status}. "
+                "Reduce the legal range or fix the oracle before judging the candidate."
+            )
+        run_current = lambda: (
+            run_program(solution_exe, cases, cfg["timeout_seconds"], cfg["input_format"]),
+            run_program(brute_exe, cases, cfg["timeout_seconds"], cfg["input_format"]),
+        )
+        failed = differs(sol, brute) and confirmed_difference(
+            run_current, cfg["confirmation_runs"], (sol, brute)
+        )
         generator.feedback(strategy, failed or sol.status != "ok" or brute.status != "ok")
         if should_log_iteration(iteration, failed, cfg["progress_interval"]):
             print(
@@ -412,9 +456,12 @@ def main() -> int:
             continue
 
         def still_fails(candidate: list[list[int]]) -> bool:
-            return differs(
-                run_program(solution_exe, candidate, cfg["timeout_seconds"], cfg["input_format"]),
-                run_program(brute_exe, candidate, cfg["timeout_seconds"], cfg["input_format"]),
+            return confirmed_difference(
+                lambda: (
+                    run_program(solution_exe, candidate, cfg["timeout_seconds"], cfg["input_format"]),
+                    run_program(brute_exe, candidate, cfg["timeout_seconds"], cfg["input_format"]),
+                ),
+                cfg["confirmation_runs"],
             )
 
         minimized, checks = minimize_batch(
@@ -422,6 +469,14 @@ def main() -> int:
         )
         final_sol = run_program(solution_exe, minimized, cfg["timeout_seconds"], cfg["input_format"])
         final_brute = run_program(brute_exe, minimized, cfg["timeout_seconds"], cfg["input_format"])
+        if not confirmed_difference(
+            lambda: (
+                run_program(solution_exe, minimized, cfg["timeout_seconds"], cfg["input_format"]),
+                run_program(brute_exe, minimized, cfg["timeout_seconds"], cfg["input_format"]),
+            ),
+            cfg["confirmation_runs"], (final_sol, final_brute),
+        ):
+            raise RuntimeError("The minimized discrepancy was not stable enough to save.")
         counterexample = root / cfg["counterexample"]
         report = root / cfg["report"]
         counterexample.write_text(encode_input(minimized, cfg["input_format"]), encoding="utf-8")

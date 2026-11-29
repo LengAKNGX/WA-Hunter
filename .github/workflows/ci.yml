@@ -17,8 +17,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Check Python syntax
-        run: python -m py_compile wa_hunter.py
+        run: python -m py_compile wa_hunter.py server/app.py
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Differential test the correct example
         run: python wa_hunter.py
+      - name: Find the known multi-group state leak
+        shell: bash
+        run: |
+          set +e
+          python wa_hunter.py --solution tests/fixtures/state_leak_solution.cpp --brute examples/brute.cpp --config examples/config.json
+          code=$?
+          set -e
+          test "$code" -eq 1
+          test -s counterexample.txt
+          test "$(head -n 1 counterexample.txt)" -ge 2

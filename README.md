@@ -72,6 +72,10 @@ python wa_hunter.py --solution path/to/solution.cpp --brute path/to/brute.cpp --
 退出码 `0` 表示测试预算内未发现差异，**不等于证明程序正确**；退出码 `2`
 表示配置、编译或环境错误。
 
+为避免把 Oracle 超时误判成候选程序错误，只有 Oracle 正常结束时，候选程序异常或
+输出不同才构成有效反例。差异和最小化结果默认都会重复执行两次并要求状态、输出
+一致；可用 `confirmation_runs` 在 1–5 次之间调整复验次数。
+
 ## 一键看错误示范 / Reproducible demo
 
 `demo/buggy_solution.cpp` 故意使用了错误的“统计相邻上升”思路。运行：
@@ -91,6 +95,8 @@ python wa_hunter.py --solution demo/buggy_solution.cpp --brute examples/brute.cp
 元素值覆盖完整的有符号 64 位整数范围。服务以
 `iterations × max_t × max_n ≤ 1000000` 自动控制
 生成工作量，并限制单个输入为 8 MiB；大规模输入仍可能使暴力 Oracle 超时。
+Web 创建页会根据 `t × n` 自动降低实际轮数并展示 Oracle 超时风险，轮数和随机种子
+收纳在“高级设置”中，通常无需手动调整。
 
 ## 反例最小化 / Counterexample minimization
 

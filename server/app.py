@@ -38,6 +38,7 @@ MAX_AI_TASKS_PER_USER_DAY = 3
 MAX_AI_TASKS_GLOBAL_DAY = 20
 MAX_ITERATIONS = 100
 MAX_MINIMIZE_CHECKS = 100
+CONFIRMATION_RUNS = 2
 POLL_SECONDS = 1.0
 WAKE = threading.Event()
 COOKIE_SECURE = os.environ.get("WAH_COOKIE_SECURE", "1") != "0"
@@ -148,7 +149,7 @@ def page(title, body, user=None, refresh=None):
     refresh_tag = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ''
     return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh_tag}<title>{esc(title)} · WA Hunter</title><style>
 *{{box-sizing:border-box}}:root{{--ink:#162033;--muted:#64748b;--line:#dbe3ee;--blue:#2563eb;--nav:#0f172a;--bg:#f4f7fb;--good:#15803d;--bad:#b91c1c;--warn:#a16207}}body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif}}header{{background:var(--nav);color:#fff}}.wrap{{max-width:1050px;margin:auto;padding:18px}}header .wrap{{display:flex;align-items:center;justify-content:space-between;gap:18px}}header strong{{font-size:20px}}header a{{color:#fff;text-decoration:none;margin-right:16px}}main{{min-height:calc(100vh - 150px)}}.hero{{padding:46px 28px;background:linear-gradient(135deg,#0f172a,#1e3a8a);color:#fff;border-radius:18px;margin:22px 0}}.hero h1{{font-size:42px;margin:.1em 0}}.hero p{{font-size:18px;max-width:760px;color:#dbeafe}}.grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}}.card{{background:#fff;border:1px solid var(--line);border-radius:12px;padding:22px;margin:16px 0;box-shadow:0 2px 8px #0f172a0a}}h1,h2,h3{{line-height:1.25}}a{{color:var(--blue)}}label{{display:block;font-weight:650;margin-top:13px}}input,textarea,select{{width:100%;padding:10px;border:1px solid #b8c4d5;border-radius:7px;font:inherit}}textarea{{min-height:170px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}}button,.btn{{display:inline-block;background:var(--blue);color:#fff;border:0;border-radius:7px;padding:10px 17px;margin-top:14px;text-decoration:none;cursor:pointer}}.secondary{{background:#334155}}.inline{{display:inline}}.navbtn{{background:none;padding:0;margin:0;color:#fff}}.who{{color:#bfdbfe;margin-right:12px}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}}pre{{white-space:pre-wrap;background:#eef2f7;padding:13px;border-radius:7px;overflow:auto}}.muted{{color:var(--muted)}}.ok{{color:var(--good)}}.bad{{color:var(--bad)}}.warn{{color:var(--warn)}}.msg{{padding:12px;background:#fff7ed;border:1px solid #fed7aa;border-radius:7px}}.pill{{display:inline-block;padding:2px 9px;border-radius:999px;background:#e2e8f0;color:#000;font-size:13px}}footer{{text-align:center;color:var(--muted);padding:22px}}footer a{{color:inherit}}@media(max-width:720px){{.grid{{grid-template-columns:1fr}}header .wrap{{display:block}}.hero h1{{font-size:32px}}.wrap{{padding:12px}}table{{font-size:13px}}}}
-</style></head><body><header><div class="wrap"><strong>WA Hunter</strong><nav>{nav}</nav></div></header><main class="wrap">{body}</main><footer>Agentic differential testing · <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener">苏ICP备2026068871号</a></footer></body></html>'''
+</style><style>.format-options{{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin:12px 0}}.format-card{{border:2px solid var(--line);border-radius:10px;padding:14px;margin:0;cursor:pointer;background:#f8fafc}}.format-card:has(input:checked){{border-color:var(--blue);background:#eff6ff}}.format-card input{{width:auto;margin-right:8px}}.format-card pre{{font-size:12px;margin:8px 0 0;padding:8px}}.advanced{{border:1px solid var(--line);border-radius:9px;padding:12px;margin-top:16px}}.advanced summary{{font-weight:700;cursor:pointer}}.recommendation{{background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:10px;margin:12px 0}}@media(max-width:720px){{.format-options{{grid-template-columns:1fr}}}}</style></head><body><header><div class="wrap"><strong>WA Hunter</strong><nav>{nav}</nav></div></header><main class="wrap">{body}</main><footer>Agentic differential testing · <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener">苏ICP备2026068871号</a></footer></body></html>'''
 
 
 def response(start, body, status="200 OK", headers=None, content_type="text/html; charset=utf-8"):
@@ -207,6 +208,23 @@ def batch_text(cases, case_format):
 def bounded_iterations(requested, max_n, max_t=1):
     workload_limit = max(1, MAX_GENERATED_VALUES // (max_n * max_t))
     return max(1, min(requested, MAX_ITERATIONS, workload_limit))
+
+
+def format_choice_fields(t_label="t 范围（例如 1,10）"):
+    return f'''<h2>输入格式</h2><div class="format-options">
+    <label class="format-card"><input type="radio" name="case_format" value="multi_array" checked><strong>多测试组（推荐）</strong><pre>t\nn1\na1 ... an1\nn2\na1 ... an2</pre></label>
+    <label class="format-card"><input type="radio" name="case_format" value="single_array"><strong>单组数组</strong><pre>n\na1 a2 ... an</pre></label></div>
+    <label>{t_label}</label><input name="t_range" value="1,10" required>
+    <p class="muted">选择单组时系统会自动把 t 固定为 1；无需手动修改上面的范围。</p>'''
+
+
+def budget_recommendation(max_t, max_n, requested=100):
+    actual = bounded_iterations(requested, max_n, max_t)
+    maximum_values = max_t * max_n
+    risk = "较高，建议缩小 n 或改进 Oracle" if maximum_values > 30000 else (
+        "中等" if maximum_values > 5000 else "较低"
+    )
+    return actual, f"系统建议并自动采用 {actual} 轮；每轮最多 {maximum_values} 个元素；Oracle 超时风险：{risk}。"
 
 
 def authoritative_constraints(row):
@@ -439,8 +457,35 @@ def run_pair(work, cases, case_format):
     return run_one(work, "solution", input_bytes), run_one(work, "brute", input_bytes)
 
 
-def differs(a, b):
-    return a["status"] != b["status"] or a["output"].split() != b["output"].split()
+def comparison_outcome(solution, oracle):
+    if oracle["status"] != "ok":
+        return "oracle_failure"
+    if solution["status"] != "ok":
+        return "candidate_failure"
+    if solution["output"].split() != oracle["output"].split():
+        return "output_mismatch"
+    return "same"
+
+
+def differs(solution, oracle):
+    return comparison_outcome(solution, oracle) in ("candidate_failure", "output_mismatch")
+
+
+def result_signature(solution, oracle):
+    return (solution["status"], tuple(solution["output"].split()),
+            oracle["status"], tuple(oracle["output"].split()))
+
+
+def confirmed_difference(run_pair_callback, attempts=CONFIRMATION_RUNS, initial=None):
+    solution, oracle = initial if initial is not None else run_pair_callback()
+    if not differs(solution, oracle):
+        return False
+    expected = result_signature(solution, oracle)
+    for _ in range(1, attempts):
+        solution, oracle = run_pair_callback()
+        if not differs(solution, oracle) or result_signature(solution, oracle) != expected:
+            return False
+    return True
 
 
 def minimize(values, predicate, lo, hi, max_checks=MAX_MINIMIZE_CHECKS):
@@ -534,17 +579,32 @@ def process_hunt(hunt_id):
         for iteration in range(1, row["iterations"] + 1):
             strategy, cases = generator.next()
             sol, brute = run_pair(work, cases, row["case_format"])
-            failed = differs(sol, brute)
+            outcome = comparison_outcome(sol, brute)
+            if outcome == "oracle_failure":
+                raise RuntimeError(
+                    f"Oracle 在第 {iteration} 轮运行失败（{brute['status']}）；"
+                    "该结果不能用于判断候选程序，请缩小范围或修复 Oracle"
+                )
+            failed = differs(sol, brute) and confirmed_difference(
+                lambda: run_pair(work, cases, row["case_format"]),
+                initial=(sol, brute),
+            )
             generator.feedback(strategy, failed)
             if not failed:
                 continue
 
             def predicate(candidate):
-                candidate_sol, candidate_brute = run_pair(work, candidate, row["case_format"])
-                return differs(candidate_sol, candidate_brute)
+                return confirmed_difference(
+                    lambda: run_pair(work, candidate, row["case_format"])
+                )
 
             minimized, checks = minimize_batch(cases, predicate, row["min_value"], row["max_value"])
             sol, brute = run_pair(work, minimized, row["case_format"])
+            if not confirmed_difference(
+                lambda: run_pair(work, minimized, row["case_format"]),
+                initial=(sol, brute),
+            ):
+                raise RuntimeError("最小化后的差异未能稳定复现，任务已停止交付")
             with db() as c:
                 c.execute("""UPDATE hunts SET status='found',strategy=?,found_iteration=?,
                     original_case=?,counterexample=?,solution_status=?,brute_status=?,
@@ -709,16 +769,22 @@ def app(env, start):
     if path == "/hunt/new" and method == "GET":
         if not user: return redirect(start, "/login")
         body = f'''<div class="card"><h1>新建 Hunt</h1><p class="msg">只提交你有权运行的代码。不要提交正在进行的比赛、考试、秘密或恶意代码。</p><p><a class="btn" href="/hunt/ai">AI 帮我生成 Oracle</a></p><h2>或手动提供 brute.cpp</h2><p class="muted">brute.cpp 必须是独立的可信实现，不能与 solution.cpp 相同。服务支持 n ≤ {MAX_TEST_N}，元素值支持完整有符号 long long 范围。请仍按原题约束填写；范围越大，暴力解越可能超时。系统会按“测试轮数 × max_n ≤ {MAX_GENERATED_VALUES}”自动降低大规模任务的轮数。</p><form method="post"><input type="hidden" name="csrf" value="{esc(user['csrf'])}"><label>任务标题</label><input name="title" maxlength="120" required placeholder="例如：Harder Horizons 贪心解法"><label>公开题目链接（可选）</label><input name="problem_url" maxlength="500" placeholder="https://..."><label>solution.cpp</label><textarea name="solution_code" maxlength="65536" required></textarea><label>brute.cpp（必须与候选解独立）</label><textarea name="brute_code" maxlength="65536" required></textarea><div class="grid"><div><label>测试轮数（大规模时自动调整）</label><input type="number" name="iterations" min="1" max="100" value="100"></div><div><label>随机种子</label><input type="number" name="seed" min="0" max="2147483647" value="20261002"></div><div><label>测试 n 范围（最大 {MAX_TEST_N}）</label><input name="n_range" value="1,30"></div></div><div class="grid"><div><label>数值最小值（long long）</label><input type="text" inputmode="numeric" name="min_value" value="1"></div><div><label>数值最大值（long long）</label><input type="text" inputmode="numeric" name="max_value" value="100000"></div><div></div></div><p class="muted">允许范围：-9223372036854775808 至 9223372036854775807。浏览器无法精确表示如此大的 number，因此这里使用文本输入并由服务器校验整数。</p><label><input style="width:auto" type="checkbox" name="consent" value="yes" required> 我有权运行这些代码，并理解未发现差异不代表程序正确。</label><button>加入队列</button></form></div>'''
-        format_fields = f'''<div class="grid"><div><label>输入格式</label><select name="case_format"><option value="multi_array" selected>多测试组：t + 每组 n 和数组</option><option value="single_array">单组：n + 数组</option></select></div><div><label>t 范围（最大 {MAX_TEST_T}）</label><input name="t_range" value="1,10"></div><div></div></div>'''
+        format_fields = format_choice_fields(f"t 范围（最大 {MAX_TEST_T}，例如 1,10）")
         body = body.replace('<form method="post">', '<p class="muted">多测试组格式为第一行 t，随后每组一行 n 和一行 n 个整数；要求 max_t × max_n ≤ ' + str(MAX_TOTAL_N) + '。</p><form method="post">' + format_fields, 1)
         body = body.replace('服务支持 n ≤ ' + str(MAX_TEST_N) + '，元素值支持完整有符号 long long 范围。请仍按原题约束填写；范围越大，暴力解越可能超时。系统会按“测试轮数 × max_n ≤ ' + str(MAX_GENERATED_VALUES) + '”自动降低大规模任务的轮数。', '服务支持单组或多组数组，元素值支持完整有符号 long long 范围，并按 t、n 与测试轮数控制总工作量。')
+        manual_options = f'''<div class="grid"><div><label>测试轮数（大规模时自动调整）</label><input type="number" name="iterations" min="1" max="100" value="100"></div><div><label>随机种子</label><input type="number" name="seed" min="0" max="2147483647" value="20261002"></div><div><label>测试 n 范围（最大 {MAX_TEST_N}）</label><input name="n_range" value="1,30"></div></div>'''
+        simple_options = f'''<label>测试 n 范围（最大 {MAX_TEST_N}）</label><input name="n_range" value="1,30"><div class="recommendation">默认由系统根据 t、n 和总工作量自动推荐实际测试轮数。</div><details class="advanced"><summary>高级设置：轮数与随机种子</summary><div class="grid"><div><label>期望测试轮数</label><input type="number" name="iterations" min="1" max="100" value="100"></div><div><label>随机种子</label><input type="number" name="seed" min="0" max="2147483647" value="20261002"></div></div></details>'''
+        body = body.replace(manual_options, simple_options, 1)
         return response(start, page("新建任务", body, user))
     if path == "/hunt/ai" and method == "GET":
         if not user: return redirect(start, "/login")
         body = f'''<div class="card"><h1>AI Hunt</h1><p class="msg">题面会发送给 DeepSeek API；候选代码不会发送，以保持 Oracle 独立。你填写的合法输入范围是权威约束，AI 只能缩小，不能扩大。AI Oracle 会先编译并等待管理员审核。当前只支持单组数组输入：第一行 n，第二行 n 个整数。</p><form method="post"><input type="hidden" name="csrf" value="{esc(user['csrf'])}"><label>任务标题</label><input name="title" maxlength="120" required><label>公开题目链接（可选）</label><input name="problem_url" maxlength="500" placeholder="https://..."><label>完整题面</label><textarea name="problem_statement" maxlength="{MAX_STATEMENT}" required placeholder="请包含 Input、Output、约束和样例说明"></textarea><label>solution.cpp</label><textarea name="solution_code" maxlength="{MAX_CODE}" required></textarea><h2>题目合法输入范围（权威约束）</h2><p class="muted">请严格照题面填写。后端会拒绝任何超出这里的 AI 建议范围。</p><div class="grid"><div><label>n 范围（最大 {MAX_TEST_N}）</label><input name="n_range" value="1,30" required></div><div><label>元素最小值（long long）</label><input type="text" inputmode="numeric" name="min_value" value="1" required></div><div><label>元素最大值（long long）</label><input type="text" inputmode="numeric" name="max_value" value="100000" required></div></div><div class="grid"><div><label>测试轮数</label><input type="number" name="iterations" min="1" max="100" value="100"></div><div><label>随机种子</label><input type="number" name="seed" min="0" max="2147483647" value="20261002"></div><div></div></div><label><input style="width:auto" type="checkbox" name="consent" value="yes" required> 我有权运行这些代码，并同意将题面和上述合法范围发送给 DeepSeek API。</label><button>生成待审核 Oracle</button></form></div>'''
         body = body.replace('当前只支持单组数组输入：第一行 n，第二行 n 个整数。', '支持单组数组和 t 组数组输入。')
-        format_fields = f'''<div class="grid"><div><label>输入格式</label><select name="case_format"><option value="multi_array" selected>多测试组：t + 每组 n 和数组</option><option value="single_array">单组：n + 数组</option></select></div><div><label>题目合法 t 范围</label><input name="t_range" value="1,10" required></div><div></div></div>'''
+        format_fields = format_choice_fields("题目合法 t 范围（例如 1,10）")
         body = body.replace('<form method="post">', '<p class="muted">支持单组数组和 t 组数组；多组格式为第一行 t，随后每组一行 n 和一行 n 个整数。</p><form method="post">' + format_fields, 1)
+        ai_options = '''<div class="grid"><div><label>测试轮数</label><input type="number" name="iterations" min="1" max="100" value="100"></div><div><label>随机种子</label><input type="number" name="seed" min="0" max="2147483647" value="20261002"></div><div></div></div>'''
+        ai_simple = '''<div class="recommendation">系统会根据 AI Oracle 建议的 t、n 和复杂度自动降低测试轮数。</div><details class="advanced"><summary>高级设置：轮数与随机种子</summary><div class="grid"><div><label>期望测试轮数</label><input type="number" name="iterations" min="1" max="100" value="100"></div><div><label>随机种子</label><input type="number" name="seed" min="0" max="2147483647" value="20261002"></div></div></details>'''
+        body = body.replace(ai_options, ai_simple, 1)
         return response(start, page("AI Hunt", body, user))
     if path == "/hunt/ai" and method == "POST":
         if not user: return redirect(start, "/login")
@@ -857,8 +923,9 @@ def app(env, start):
         statement = f'<h3>提交的题面</h3><pre>{esc(row["problem_statement"])}</pre>' if row["problem_statement"] else ''
         submission = f'''<details><summary>查看提交内容</summary>{problem_link}{statement}<h3>solution.cpp</h3><pre>{esc(row['solution_code'])}</pre></details>'''
         limits = authoritative_constraints(row)
+        _, budget_note = budget_recommendation(row["max_t"], row["max_n"], row["iterations"])
         legal_range = f'''<p><strong>题目合法范围：</strong>t ∈ [{limits['min_t']},{limits['max_t']}] · n ∈ [{limits['min_n']},{limits['max_n']}] · value ∈ [{limits['min_value']},{limits['max_value']}]</p>''' if row["input_mode"] == "ai" else ''
-        body = f'''<div class="card"><h1>Hunt #{row['id']} · {esc(row['title'])}</h1><h2 class="{cls}">{esc(status_label(row['status']))}</h2><p>{esc(row['detail'])}</p>{legal_range}<p class="muted">实际测试：{row['iterations']} 轮 · seed {row['seed']} · 格式 {row['case_format']} · t ∈ [{row['min_t']},{row['max_t']}] · n ∈ [{row['min_n']},{row['max_n']}] · value ∈ [{row['min_value']},{row['max_value']}]</p>{submission}{oracle}{extra}<p>¥1 交付状态：<strong>{esc(payment_state(row))}</strong></p></div>'''
+        body = f'''<div class="card"><h1>Hunt #{row['id']} · {esc(row['title'])}</h1><h2 class="{cls}">{esc(status_label(row['status']))}</h2><p>{esc(row['detail'])}</p>{legal_range}<div class="recommendation">{esc(budget_note)}</div><p class="muted">实际测试：{row['iterations']} 轮 · seed {row['seed']} · 格式 {row['case_format']} · t ∈ [{row['min_t']},{row['max_t']}] · n ∈ [{row['min_n']},{row['max_n']}] · value ∈ [{row['min_value']},{row['max_value']}]</p>{submission}{oracle}{extra}<p>¥1 交付状态：<strong>{esc(payment_state(row))}</strong></p></div>'''
         return response(start, page(f"Hunt #{row['id']}", body, user, 3 if row["status"] in ("oracle_queued", "oracle_running", "queued", "running") else None))
     match = re.fullmatch(r"/hunt/(\d+)/payment-qr/(wechat|alipay)", path)
     if match and method == "GET":
