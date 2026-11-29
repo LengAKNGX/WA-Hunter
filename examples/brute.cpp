@@ -8,10 +8,7 @@ using namespace std;
 // dp[r][m] = maximum number of days for prefix [0..r] when the final day's
 // maximum is m. Every possible last segment [left..right] is considered.
 // Complexity is O(n^3) in the worst case, suitable for WA Hunter's small tests.
-int main() {
-    ios::sync_with_stdio(false);
-    cin.tie(nullptr);
-
+void solve() {
     int n;
     cin >> n;
     vector<int> difficulty(n);
@@ -42,5 +39,13 @@ int main() {
         answer = max(answer, days);
     }
     cout << answer << '\n';
+}
+
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+    int t;
+    cin >> t;
+    while (t--) solve();
     return 0;
 }

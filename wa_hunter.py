@@ -6,14 +6,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shlex
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from server.core import ArrayGenerator, HuntEngine, SearchStats, encode_case, minimize
+from server.core import (
+    ArrayGenerator, HuntEngine, SearchStats, encode_input,
+)
 
 
 @dataclass
@@ -32,12 +33,14 @@ def coverage_markdown(stats: HuntStats, elapsed_ms: float) -> str:
         f"| {name} | {stats.strategy_counts.get(name, 0)} |"
         for name in ArrayGenerator.STRATEGIES
     )
-    average_n = stats.total_elements / stats.cases if stats.cases else 0
+    average_input_size = stats.total_elements / stats.cases if stats.cases else 0
     return f"""## Test coverage
 
-- Executed cases: {stats.cases}
+- Executed generated inputs: {stats.cases}
+- Test groups: {stats.groups}
 - Generated elements: {stats.total_elements}
-- Average / maximum n: {average_n:.1f} / {stats.max_n}
+- Average elements per input: {average_input_size:.1f}
+- Maximum t / group n: {stats.max_t} / {stats.max_n}
 - Total hunt time: {elapsed_ms:.2f} ms
 - Non-OK runs: solution {stats.solution_non_ok}, brute {stats.brute_non_ok}
 
@@ -63,6 +66,11 @@ def load_config(path: Path) -> dict:
         "report": "report.md",
         "counterexample": "counterexample.txt",
         "progress_interval": 25,
+        "confirmation_runs": 2,
+        "input_format": "single_array",
+        "min_t": 1,
+        "max_t": 1,
+        "max_total_n": 100000,
     }
     defaults.update(cfg)
     if defaults["min_n"] < 1 or defaults["max_n"] < defaults["min_n"]:
@@ -71,6 +79,16 @@ def load_config(path: Path) -> dict:
         raise ValueError("Require min_value <= max_value")
     if defaults["progress_interval"] < 1:
         raise ValueError("Require progress_interval >= 1")
+    if not 1 <= defaults["confirmation_runs"] <= 5:
+        raise ValueError("Require 1 <= confirmation_runs <= 5")
+    if defaults["input_format"] not in ("single_array", "multi_array"):
+        raise ValueError("Require input_format to be single_array or multi_array")
+    if defaults["input_format"] == "single_array":
+        defaults["min_t"] = defaults["max_t"] = 1
+    if defaults["min_t"] < 1 or defaults["max_t"] < defaults["min_t"]:
+        raise ValueError("Require 1 <= min_t <= max_t")
+    if defaults["max_t"] * defaults["max_n"] > defaults["max_total_n"]:
+        raise ValueError("Require max_t * max_n <= max_total_n")
     return defaults
 
 
@@ -81,11 +99,12 @@ def compile_cpp(source: Path, output: Path, cfg: dict) -> None:
         raise RuntimeError(f"Compilation failed: {source}\n{result.stderr}")
 
 
-def run_program(executable: Path, values: list[int], timeout: float) -> RunResult:
+def run_program(executable: Path, cases: list[list[int]], timeout: float,
+                input_format: str = "single_array") -> RunResult:
     start = time.perf_counter()
     try:
         result = subprocess.run(
-            [str(executable.resolve())], input=encode_case(values), capture_output=True,
+            [str(executable.resolve())], input=encode_input(cases, input_format), capture_output=True,
             text=True, timeout=timeout,
         )
         status = "ok" if result.returncode == 0 else f"runtime_error({result.returncode})"
@@ -98,10 +117,6 @@ def run_program(executable: Path, values: list[int], timeout: float) -> RunResul
                          (time.perf_counter() - start) * 1000)
 
 
-def differs(a: RunResult, b: RunResult) -> bool:
-    return a.status != b.status or a.output.split() != b.output.split()
-
-
 def should_log_iteration(iteration: int, failed: bool, progress_interval: int) -> bool:
     """Keep logs readable while always showing initial strategy coverage and failures."""
     return failed or iteration <= len(ArrayGenerator.STRATEGIES) or iteration % progress_interval == 0
@@ -111,7 +126,7 @@ def fenced(text: str) -> str:
     return text if text else "(empty)"
 
 
-def write_report(path: Path, original: list[int], minimized: list[int], strategy: str,
+def write_report(path: Path, original: list[list[int]], minimized: list[list[int]], strategy: str,
                  iteration: int, sol: RunResult, brute: RunResult, checks: int, cfg: dict,
                  stats: HuntStats, elapsed_ms: float) -> None:
     content = f"""# WA Hunter Report
@@ -119,12 +134,13 @@ def write_report(path: Path, original: list[int], minimized: list[int], strategy
 ## Result
 
 Counterexample found on iteration **{iteration}** using strategy **{strategy}**.
-The original case had {len(original)} element(s); minimization reduced it to {len(minimized)}.
+The original input had {len(original)} test group(s) and {sum(map(len, original))} element(s);
+minimization reduced it to {len(minimized)} group(s) and {sum(map(len, minimized))} element(s).
 
 ## Minimized counterexample
 
 ```text
-{encode_case(minimized).rstrip()}
+{encode_input(minimized, cfg['input_format']).rstrip()}
 ```
 
 ## Program behavior
@@ -165,6 +181,8 @@ proof of correctness**.
 
 - Random seed: {cfg['seed']}
 - Requested run budget: {cfg['iterations']} iterations
+- Input format: {cfg['input_format']}
+- t range: [{cfg['min_t']}, {cfg['max_t']}]
 - n range: [{cfg['min_n']}, {cfg['max_n']}]
 - value range: [{cfg['min_value']}, {cfg['max_value']}]
 
@@ -193,32 +211,34 @@ def main() -> int:
     compile_cpp(root / args.solution, solution_exe, cfg)
     compile_cpp(root / args.brute, brute_exe, cfg)
 
-    def run_pair(values: list[int]) -> tuple[RunResult, RunResult]:
+    def run_pair(cases: list[int]) -> tuple[RunResult, RunResult]:
         return (
-            run_program(solution_exe, values, cfg["timeout_seconds"]),
-            run_program(brute_exe, values, cfg["timeout_seconds"]),
+            run_program(solution_exe, cases, cfg["timeout_seconds"], cfg["input_format"]),
+            run_program(brute_exe, cases, cfg["timeout_seconds"], cfg["input_format"]),
         )
 
-    def log_case(iteration, strategy, values, _solution, _brute, failed):
+    def log_case(iteration, strategy, cases, _solution, _brute, failed):
         if should_log_iteration(iteration, failed, cfg["progress_interval"]):
             print(
                 f"[agent] iteration={iteration} strategy={strategy} "
-                f"n={len(values)} result={'DIFF' if failed else 'same'}"
+                f"t={len(cases)} total_n={sum(map(len, cases))} "
+                f"result={'DIFF' if failed else 'same'}"
             )
 
-    outcome = HuntEngine(cfg, run_pair, differs).run(cfg["iterations"], log_case)
+    outcome = HuntEngine(cfg, run_pair, confirmation_runs=cfg["confirmation_runs"]).run(cfg["iterations"], log_case)
     if outcome.found:
         counterexample = root / cfg["counterexample"]
         report = root / cfg["report"]
-        counterexample.write_text(encode_case(outcome.minimized), encoding="utf-8")
+        counterexample.write_text(encode_input(outcome.minimized, cfg["input_format"]), encoding="utf-8")
         write_report(
             report, outcome.original, outcome.minimized, outcome.strategy,
             outcome.iteration, outcome.solution, outcome.brute,
             outcome.minimize_checks, cfg, outcome.stats, outcome.stats.elapsed_ms,
         )
         print(
-            f"[agent] minimized {len(outcome.original)} -> {len(outcome.minimized)} "
-            f"elements ({outcome.minimize_checks} checks)"
+            f"[agent] minimized {len(outcome.original)} groups/{sum(map(len, outcome.original))} elements -> "
+            f"{len(outcome.minimized)} groups/{sum(map(len, outcome.minimized))} elements "
+            f"({outcome.minimize_checks} checks)"
         )
         print(f"[agent] saved {counterexample} and {report}")
         return 1
