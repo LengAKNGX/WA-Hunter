@@ -1,17 +1,20 @@
 import hashlib
 import io
-import sys
 import sqlite3
 import time
 import unittest
 from pathlib import Path
 
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
-import app
+from server import app
+from server.core import (
+    ArrayGenerator, comparison_outcome, confirmed_difference, differs, minimize, minimize_batch,
+)
 
 
 class OracleValidationTests(unittest.TestCase):
+    def test_server_uses_shared_generator(self):
+        self.assertIs(app.Generator, ArrayGenerator)
+
     def test_accepts_bounded_cpp_oracle(self):
         result = app.validate_oracle({
             "supported": True,
@@ -53,8 +56,13 @@ class OracleValidationTests(unittest.TestCase):
 
     def test_server_minimize_keeps_int64_precision(self):
         value = app.INT64_MIN
-        result, _ = app.minimize([value], lambda a: a[0] <= -(2**62), value, app.INT64_MAX)
+        result, _ = minimize([value], lambda a: a[0] <= -(2**62), value, app.INT64_MAX)
         self.assertEqual(result, [-(2**62)])
+
+    def test_server_minimizer_respects_check_budget(self):
+        values = list(range(30))
+        _, checks = minimize(values, lambda _: False, -100, 100, max_checks=app.MAX_MINIMIZE_CHECKS)
+        self.assertLessEqual(checks, app.MAX_MINIMIZE_CHECKS)
 
     def test_large_n_reduces_iteration_budget(self):
         self.assertEqual(app.MAX_TEST_N, 100000)
@@ -69,7 +77,7 @@ class OracleValidationTests(unittest.TestCase):
         )
 
     def test_server_batch_minimize_removes_irrelevant_groups(self):
-        result, checks = app.minimize_batch(
+        result, checks = minimize_batch(
             [[8], [7, -99], [6]],
             lambda cases: any(x < 0 for group in cases for x in group),
             -100, 100,
@@ -80,14 +88,14 @@ class OracleValidationTests(unittest.TestCase):
     def test_oracle_timeout_is_inconclusive_not_difference(self):
         solution = {"status": "ok", "output": "1"}
         oracle = {"status": "timeout", "output": ""}
-        self.assertEqual(app.comparison_outcome(solution, oracle), "oracle_failure")
-        self.assertFalse(app.differs(solution, oracle))
+        self.assertEqual(comparison_outcome(solution, oracle), "oracle_failure")
+        self.assertFalse(differs(solution, oracle))
 
     def test_confirmation_requires_repeatable_output(self):
         first = ({"status": "ok", "output": "2"}, {"status": "ok", "output": "1"})
         second = ({"status": "ok", "output": "3"}, {"status": "ok", "output": "1"})
         runs = iter([first, second])
-        self.assertFalse(app.confirmed_difference(lambda: next(runs), attempts=2))
+        self.assertFalse(confirmed_difference(lambda: next(runs), attempts=2))
 
     def test_budget_recommendation_reduces_large_jobs(self):
         iterations, text = app.budget_recommendation(10, 10000, 100)

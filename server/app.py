@@ -5,7 +5,6 @@ import hmac
 import html
 import json
 import os
-import random
 import re
 import secrets
 import sqlite3
@@ -20,6 +19,15 @@ from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs
 from urllib.request import Request, urlopen
 from wsgiref.simple_server import WSGIServer, WSGIRequestHandler, make_server
+
+try:
+    from .core import (
+        ArrayGenerator, HuntEngine, OracleFailure, UnstableDifference, encode_input,
+    )
+except ImportError:  # Production executes app.py directly with core.py beside it.
+    from core import (
+        ArrayGenerator, HuntEngine, OracleFailure, UnstableDifference, encode_input,
+    )
 
 BASE = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("WAH_DB", BASE / "data" / "oj.db"))
@@ -193,16 +201,7 @@ def csrf_ok(user, form):
     return bool(user and hmac.compare_digest(user["csrf"], form.get("csrf", "")))
 
 
-def case_text(values):
-    return f"{len(values)}\n{' '.join(map(str, values))}\n"
-
-
-def batch_text(cases, case_format):
-    if case_format == "single_array":
-        if len(cases) != 1:
-            raise ValueError("单组输入必须恰好包含一个数组")
-        return case_text(cases[0])
-    return str(len(cases)) + "\n" + "".join(case_text(values) for values in cases)
+batch_text = encode_input
 
 
 def bounded_iterations(requested, max_n, max_t=1):
@@ -238,50 +237,7 @@ def authoritative_constraints(row):
     }
 
 
-class Generator:
-    strategies = ["random", "boundary", "all_equal", "increasing", "decreasing", "many_duplicates", "extreme_mix"]
-
-    def __init__(self, row):
-        self.lo, self.hi = row["min_value"], row["max_value"]
-        self.min_n, self.max_n = row["min_n"], row["max_n"]
-        self.min_t, self.max_t = row["min_t"], row["max_t"]
-        self.rng = random.Random(row["seed"])
-        self.cursor = 0
-        self.weights = {name: 1 for name in self.strategies}
-
-    def _make(self, name):
-        n = self.rng.randint(self.min_n, self.max_n)
-        lo, hi = self.lo, self.hi
-        if name == "random":
-            return [self.rng.randint(lo, hi) for _ in range(n)]
-        if name == "boundary":
-            pool = [lo, hi]
-            return [pool[i % 2] for i in range(n)]
-        if name == "all_equal":
-            pool = [lo, hi] + ([0] if lo <= 0 <= hi else [])
-            return [self.rng.choice(pool)] * n
-        if name == "increasing":
-            return sorted(self.rng.randint(lo, hi) for _ in range(n))
-        if name == "decreasing":
-            return sorted((self.rng.randint(lo, hi) for _ in range(n)), reverse=True)
-        if name == "many_duplicates":
-            pool = [self.rng.randint(lo, hi) for _ in range(min(3, n))]
-            return [self.rng.choice(pool) for _ in range(n)]
-        pool = [lo, hi] + ([0] if lo <= 0 <= hi else [])
-        return [pool[i % len(pool)] for i in range(n)]
-
-    def next(self):
-        if self.cursor < len(self.strategies):
-            name = self.strategies[self.cursor]
-            self.cursor += 1
-        else:
-            name = self.rng.choices(self.strategies, weights=[self.weights[x] for x in self.strategies], k=1)[0]
-        t = self.rng.randint(self.min_t, self.max_t)
-        return name, [self._make(name) for _ in range(t)]
-
-    def feedback(self, strategy, interesting):
-        if interesting:
-            self.weights[strategy] = min(8, self.weights[strategy] + 3)
+Generator = ArrayGenerator
 
 
 def sandbox_cmd(work, inner, memory_mb, cpu_seconds):
@@ -457,161 +413,42 @@ def run_pair(work, cases, case_format):
     return run_one(work, "solution", input_bytes), run_one(work, "brute", input_bytes)
 
 
-def comparison_outcome(solution, oracle):
-    if oracle["status"] != "ok":
-        return "oracle_failure"
-    if solution["status"] != "ok":
-        return "candidate_failure"
-    if solution["output"].split() != oracle["output"].split():
-        return "output_mismatch"
-    return "same"
-
-
-def differs(solution, oracle):
-    return comparison_outcome(solution, oracle) in ("candidate_failure", "output_mismatch")
-
-
-def result_signature(solution, oracle):
-    return (solution["status"], tuple(solution["output"].split()),
-            oracle["status"], tuple(oracle["output"].split()))
-
-
-def confirmed_difference(run_pair_callback, attempts=CONFIRMATION_RUNS, initial=None):
-    solution, oracle = initial if initial is not None else run_pair_callback()
-    if not differs(solution, oracle):
-        return False
-    expected = result_signature(solution, oracle)
-    for _ in range(1, attempts):
-        solution, oracle = run_pair_callback()
-        if not differs(solution, oracle) or result_signature(solution, oracle) != expected:
-            return False
-    return True
-
-
-def minimize(values, predicate, lo, hi, max_checks=MAX_MINIMIZE_CHECKS):
-    current, checks, granularity = values[:], 0, 2
-    while len(current) >= 2 and checks < max_checks:
-        chunk = max(1, (len(current) + granularity - 1) // granularity)
-        reduced = False
-        for start in range(0, len(current), chunk):
-            candidate = current[:start] + current[start + chunk:]
-            if not candidate:
-                continue
-            checks += 1
-            if predicate(candidate):
-                current, reduced = candidate, True
-                granularity = max(2, granularity - 1)
-                break
-            if checks >= max_checks:
-                break
-        if not reduced:
-            if granularity >= len(current):
-                break
-            granularity = min(len(current), granularity * 2)
-    for i in range(len(current)):
-        if checks >= max_checks:
-            break
-        original = current[i]
-        candidates = [0, 1 if original > 0 else -1]
-        x = original
-        while abs(x) > 1:
-            x = x // 2 if x >= 0 else -((-x) // 2)
-            candidates.append(x)
-        for value in dict.fromkeys(candidates):
-            if value == current[i] or not lo <= value <= hi:
-                continue
-            candidate = current[:]
-            candidate[i] = value
-            checks += 1
-            if predicate(candidate):
-                current = candidate
-                break
-            if checks >= max_checks:
-                break
-    return current, checks
-
-
-def minimize_batch(cases, predicate, lo, hi):
-    current, checks, granularity = [values[:] for values in cases], 0, 2
-    while len(current) >= 2 and checks < MAX_MINIMIZE_CHECKS:
-        chunk = max(1, (len(current) + granularity - 1) // granularity)
-        reduced = False
-        for start in range(0, len(current), chunk):
-            candidate = current[:start] + current[start + chunk:]
-            if not candidate:
-                continue
-            checks += 1
-            if predicate(candidate):
-                current, reduced = candidate, True
-                granularity = max(2, granularity - 1)
-                break
-            if checks >= MAX_MINIMIZE_CHECKS:
-                break
-        if not reduced:
-            if granularity >= len(current):
-                break
-            granularity = min(len(current), granularity * 2)
-    for index in range(len(current)):
-        if checks >= MAX_MINIMIZE_CHECKS:
-            break
-        remaining = MAX_MINIMIZE_CHECKS - checks
-        def group_fails(values, index=index):
-            candidate = [group[:] for group in current]
-            candidate[index] = values
-            return predicate(candidate)
-        minimized, used = minimize(current[index], group_fails, lo, hi, remaining)
-        current[index] = minimized
-        checks += used
-    return current, checks
-
-
 def process_hunt(hunt_id):
     with db() as c:
         row = c.execute("SELECT * FROM hunts WHERE id=?", (hunt_id,)).fetchone()
     if not row:
         return
-    now = int(time.time())
     with tempfile.TemporaryDirectory(prefix=f"hunt-{hunt_id}-", dir=JOB_ROOT) as work:
         Path(work, "solution.cpp").write_text(row["solution_code"], encoding="utf-8")
         Path(work, "brute.cpp").write_text(row["brute_code"], encoding="utf-8")
         compile_pair(work)
-        generator = Generator(row)
-        for iteration in range(1, row["iterations"] + 1):
-            strategy, cases = generator.next()
-            sol, brute = run_pair(work, cases, row["case_format"])
-            outcome = comparison_outcome(sol, brute)
-            if outcome == "oracle_failure":
-                raise RuntimeError(
-                    f"Oracle 在第 {iteration} 轮运行失败（{brute['status']}）；"
-                    "该结果不能用于判断候选程序，请缩小范围或修复 Oracle"
-                )
-            failed = differs(sol, brute) and confirmed_difference(
-                lambda: run_pair(work, cases, row["case_format"]),
-                initial=(sol, brute),
-            )
-            generator.feedback(strategy, failed)
-            if not failed:
-                continue
-
-            def predicate(candidate):
-                return confirmed_difference(
-                    lambda: run_pair(work, candidate, row["case_format"])
-                )
-
-            minimized, checks = minimize_batch(cases, predicate, row["min_value"], row["max_value"])
-            sol, brute = run_pair(work, minimized, row["case_format"])
-            if not confirmed_difference(
-                lambda: run_pair(work, minimized, row["case_format"]),
-                initial=(sol, brute),
-            ):
-                raise RuntimeError("最小化后的差异未能稳定复现，任务已停止交付")
+        engine = HuntEngine(
+            row,
+            lambda cases: run_pair(work, cases, row["case_format"]),
+            confirmation_runs=CONFIRMATION_RUNS,
+            max_minimize_checks=MAX_MINIMIZE_CHECKS,
+        )
+        try:
+            outcome = engine.run(row["iterations"])
+        except OracleFailure as exc:
+            raise RuntimeError(
+                f"Oracle 在第 {exc.iteration} 轮运行失败（{exc.status}）；"
+                "请缩小范围或修复 Oracle"
+            ) from exc
+        except UnstableDifference as exc:
+            raise RuntimeError("差异未能稳定复现，任务已停止交付") from exc
+        if outcome.found:
             with db() as c:
                 c.execute("""UPDATE hunts SET status='found',strategy=?,found_iteration=?,
                     original_case=?,counterexample=?,solution_status=?,brute_status=?,
                     solution_output=?,brute_output=?,detail=?,minimize_checks=?,updated_at=? WHERE id=?""",
-                    (strategy, iteration, batch_text(cases, row["case_format"]), batch_text(minimized, row["case_format"]), sol["status"],
-                     brute["status"], sol["output"][:4000], brute["output"][:4000],
-                     f"从 {len(cases)} 组/{sum(map(len, cases))} 个元素缩减到 {len(minimized)} 组/{sum(map(len, minimized))} 个元素", checks, now, hunt_id))
+                    (outcome.strategy, outcome.iteration, batch_text(outcome.original, row["case_format"]),
+                     batch_text(outcome.minimized, row["case_format"]), outcome.solution["status"],
+                     outcome.brute["status"], outcome.solution["output"][:4000],
+                     outcome.brute["output"][:4000],
+                     f"从 {len(outcome.original)} 组/{sum(map(len, outcome.original))} 个元素"
+                     f"缩减到 {len(outcome.minimized)} 组/{sum(map(len, outcome.minimized))} 个元素",
+                     outcome.minimize_checks, int(time.time()), hunt_id))
             return
     with db() as c:
         c.execute("UPDATE hunts SET status='not_found',detail=?,updated_at=? WHERE id=?",

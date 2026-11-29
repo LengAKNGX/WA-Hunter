@@ -6,13 +6,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import random
-import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+
+from server.core import (
+    ArrayGenerator, HuntEngine, SearchStats, encode_input,
+)
 
 
 @dataclass
@@ -23,28 +25,7 @@ class RunResult:
     elapsed_ms: float
 
 
-@dataclass
-class HuntStats:
-    """Small, deterministic telemetry used to explain what a hunt actually covered."""
-
-    cases: int = 0
-    groups: int = 0
-    total_elements: int = 0
-    max_t: int = 0
-    max_n: int = 0
-    strategy_counts: dict[str, int] = field(default_factory=dict)
-    solution_non_ok: int = 0
-    brute_non_ok: int = 0
-
-    def record(self, strategy: str, cases: list[list[int]], sol: RunResult, brute: RunResult) -> None:
-        self.cases += 1
-        self.groups += len(cases)
-        self.total_elements += sum(map(len, cases))
-        self.max_t = max(self.max_t, len(cases))
-        self.max_n = max(self.max_n, *(map(len, cases)))
-        self.strategy_counts[strategy] = self.strategy_counts.get(strategy, 0) + 1
-        self.solution_non_ok += sol.status != "ok"
-        self.brute_non_ok += brute.status != "ok"
+HuntStats = SearchStats  # Backward-compatible public name used by existing reports/tests.
 
 
 def coverage_markdown(stats: HuntStats, elapsed_ms: float) -> str:
@@ -118,20 +99,6 @@ def compile_cpp(source: Path, output: Path, cfg: dict) -> None:
         raise RuntimeError(f"Compilation failed: {source}\n{result.stderr}")
 
 
-def encode_case(values: list[int]) -> str:
-    return f"{len(values)}\n{' '.join(map(str, values))}\n"
-
-
-def encode_input(cases: list[list[int]], input_format: str) -> str:
-    if not cases or any(not values for values in cases):
-        raise ValueError("Every input must contain at least one non-empty array")
-    if input_format == "single_array":
-        if len(cases) != 1:
-            raise ValueError("single_array input requires exactly one test case")
-        return encode_case(cases[0])
-    return str(len(cases)) + "\n" + "".join(encode_case(values) for values in cases)
-
-
 def run_program(executable: Path, cases: list[list[int]], timeout: float,
                 input_format: str = "single_array") -> RunResult:
     start = time.perf_counter()
@@ -150,189 +117,9 @@ def run_program(executable: Path, cases: list[list[int]], timeout: float,
                          (time.perf_counter() - start) * 1000)
 
 
-def comparison_outcome(solution: RunResult, oracle: RunResult) -> str:
-    """Classify evidence without treating an unhealthy oracle as a counterexample."""
-    if oracle.status != "ok":
-        return "oracle_failure"
-    if solution.status != "ok":
-        return "candidate_failure"
-    if solution.output.split() != oracle.output.split():
-        return "output_mismatch"
-    return "same"
-
-
-def differs(solution: RunResult, oracle: RunResult) -> bool:
-    return comparison_outcome(solution, oracle) in ("candidate_failure", "output_mismatch")
-
-
-def result_signature(solution: RunResult, oracle: RunResult) -> tuple:
-    return (solution.status, tuple(solution.output.split()),
-            oracle.status, tuple(oracle.output.split()))
-
-
-def confirmed_difference(run_pair, attempts: int, initial=None) -> bool:
-    """Require the same valid discrepancy on every confirmation run."""
-    solution, oracle = initial if initial is not None else run_pair()
-    if not differs(solution, oracle):
-        return False
-    expected = result_signature(solution, oracle)
-    for _ in range(1, attempts):
-        solution, oracle = run_pair()
-        if not differs(solution, oracle) or result_signature(solution, oracle) != expected:
-            return False
-    return True
-
-
 def should_log_iteration(iteration: int, failed: bool, progress_interval: int) -> bool:
     """Keep logs readable while always showing initial strategy coverage and failures."""
     return failed or iteration <= len(ArrayGenerator.STRATEGIES) or iteration % progress_interval == 0
-
-
-class ArrayGenerator:
-    STRATEGIES = [
-        "random", "boundary", "all_equal", "increasing", "decreasing",
-        "many_duplicates", "extreme_mix",
-    ]
-
-    def __init__(self, cfg: dict, rng: random.Random):
-        self.cfg, self.rng = cfg, rng
-        self.weights = {name: 1 for name in self.STRATEGIES}
-        self.cursor = 0
-
-    def next_case(self) -> tuple[str, list[int]]:
-        # Guarantee coverage first; later select strategies using feedback-adjusted weights.
-        if self.cursor < len(self.STRATEGIES):
-            strategy = self.STRATEGIES[self.cursor]
-            self.cursor += 1
-        else:
-            strategy = self.rng.choices(
-                self.STRATEGIES, weights=[self.weights[x] for x in self.STRATEGIES], k=1
-            )[0]
-        return strategy, self._make(strategy)
-
-    def next_batch(self) -> tuple[str, list[list[int]]]:
-        strategy, first = self.next_case()
-        t = self.rng.randint(self.cfg["min_t"], self.cfg["max_t"])
-        cases = [first]
-        while len(cases) < t:
-            cases.append(self._make(strategy))
-        return strategy, cases
-
-    def feedback(self, strategy: str, interesting: bool) -> None:
-        # Agent feedback: favor strategies producing a failure or unusual execution status.
-        self.weights[strategy] = min(8, self.weights[strategy] + (3 if interesting else 0))
-
-    def _n(self) -> int:
-        return self.rng.randint(self.cfg["min_n"], self.cfg["max_n"])
-
-    def _make(self, strategy: str) -> list[int]:
-        lo, hi, n = self.cfg["min_value"], self.cfg["max_value"], self._n()
-        if strategy == "random":
-            return [self.rng.randint(lo, hi) for _ in range(n)]
-        if strategy == "boundary":
-            # All-negative data catches a common max-subarray initialization bug.
-            negatives = [x for x in (lo, -1) if lo <= x <= hi and x < 0]
-            if negatives:
-                return [self.rng.choice(negatives) for _ in range(n)]
-            return [lo, hi][:n] if n <= 2 else [lo] + [hi] * (n - 1)
-        if strategy == "all_equal":
-            return [self.rng.choice([lo, hi, 0] if lo <= 0 <= hi else [lo, hi])] * n
-        if strategy == "increasing":
-            return sorted(self.rng.randint(lo, hi) for _ in range(n))
-        if strategy == "decreasing":
-            return sorted((self.rng.randint(lo, hi) for _ in range(n)), reverse=True)
-        if strategy == "many_duplicates":
-            pool = [self.rng.randint(lo, hi) for _ in range(min(3, n))]
-            return [self.rng.choice(pool) for _ in range(n)]
-        pool = [lo, hi]
-        if lo <= 0 <= hi:
-            pool.append(0)
-        return [pool[i % len(pool)] for i in range(n)]
-
-
-def minimize(values: list[int], predicate, min_value: int | None = None,
-             max_value: int | None = None) -> tuple[list[int], int]:
-    current, checks = values[:], 0
-    # Delta debugging by chunks: remove increasingly small portions while failure remains.
-    granularity = 2
-    while len(current) >= 2:
-        chunk = max(1, (len(current) + granularity - 1) // granularity)
-        reduced = False
-        for start in range(0, len(current), chunk):
-            candidate = current[:start] + current[start + chunk:]
-            if not candidate:
-                continue
-            checks += 1
-            if predicate(candidate):
-                current, reduced = candidate, True
-                granularity = max(2, granularity - 1)
-                break
-        if not reduced:
-            if granularity >= len(current):
-                break
-            granularity = min(len(current), granularity * 2)
-
-    # Greedily shrink each value toward simple representatives.
-    for i in range(len(current)):
-        original = current[i]
-        candidates = [0]
-        if original != 0:
-            candidates += [1 if original > 0 else -1]
-            x = original
-            while abs(x) > 1:
-                x = x // 2 if x >= 0 else -((-x) // 2)
-                candidates.append(x)
-        for value in dict.fromkeys(candidates):
-            if min_value is not None and value < min_value:
-                continue
-            if max_value is not None and value > max_value:
-                continue
-            if value == current[i]:
-                continue
-            candidate = current[:]
-            candidate[i] = value
-            checks += 1
-            if predicate(candidate):
-                current = candidate
-                break
-    return current, checks
-
-
-def minimize_batch(cases: list[list[int]], predicate, min_value: int | None = None,
-                   max_value: int | None = None) -> tuple[list[list[int]], int]:
-    """Minimize a multi-test input, first by test groups and then within groups."""
-    current = [values[:] for values in cases]
-    checks = 0
-    granularity = 2
-    while len(current) >= 2:
-        chunk = max(1, (len(current) + granularity - 1) // granularity)
-        reduced = False
-        for start in range(0, len(current), chunk):
-            candidate = current[:start] + current[start + chunk:]
-            if not candidate:
-                continue
-            checks += 1
-            if predicate(candidate):
-                current, reduced = candidate, True
-                granularity = max(2, granularity - 1)
-                break
-        if not reduced:
-            if granularity >= len(current):
-                break
-            granularity = min(len(current), granularity * 2)
-
-    for index in range(len(current)):
-        def group_fails(values: list[int], index: int = index) -> bool:
-            candidate = [group[:] for group in current]
-            candidate[index] = values
-            return predicate(candidate)
-
-        minimized, group_checks = minimize(
-            current[index], group_fails, min_value, max_value
-        )
-        current[index] = minimized
-        checks += group_checks
-    return current, checks
 
 
 def fenced(text: str) -> str:
@@ -424,78 +211,40 @@ def main() -> int:
     compile_cpp(root / args.solution, solution_exe, cfg)
     compile_cpp(root / args.brute, brute_exe, cfg)
 
-    rng, generator = random.Random(cfg["seed"]), ArrayGenerator(cfg, random.Random(cfg["seed"]))
-    del rng  # generator owns the deterministic random stream
-    stats, hunt_start = HuntStats(), time.perf_counter()
-    for iteration in range(1, cfg["iterations"] + 1):
-        strategy, cases = generator.next_batch()
-        sol = run_program(solution_exe, cases, cfg["timeout_seconds"], cfg["input_format"])
-        brute = run_program(brute_exe, cases, cfg["timeout_seconds"], cfg["input_format"])
-        stats.record(strategy, cases, sol, brute)
-        outcome = comparison_outcome(sol, brute)
-        if outcome == "oracle_failure":
-            raise RuntimeError(
-                f"Oracle failed on iteration {iteration}: {brute.status}. "
-                "Reduce the legal range or fix the oracle before judging the candidate."
-            )
-        run_current = lambda: (
+    def run_pair(cases: list[int]) -> tuple[RunResult, RunResult]:
+        return (
             run_program(solution_exe, cases, cfg["timeout_seconds"], cfg["input_format"]),
             run_program(brute_exe, cases, cfg["timeout_seconds"], cfg["input_format"]),
         )
-        failed = differs(sol, brute) and confirmed_difference(
-            run_current, cfg["confirmation_runs"], (sol, brute)
-        )
-        generator.feedback(strategy, failed or sol.status != "ok" or brute.status != "ok")
+
+    def log_case(iteration, strategy, cases, _solution, _brute, failed):
         if should_log_iteration(iteration, failed, cfg["progress_interval"]):
             print(
                 f"[agent] iteration={iteration} strategy={strategy} "
                 f"t={len(cases)} total_n={sum(map(len, cases))} "
                 f"result={'DIFF' if failed else 'same'}"
             )
-        if not failed:
-            continue
 
-        def still_fails(candidate: list[list[int]]) -> bool:
-            return confirmed_difference(
-                lambda: (
-                    run_program(solution_exe, candidate, cfg["timeout_seconds"], cfg["input_format"]),
-                    run_program(brute_exe, candidate, cfg["timeout_seconds"], cfg["input_format"]),
-                ),
-                cfg["confirmation_runs"],
-            )
-
-        minimized, checks = minimize_batch(
-            cases, still_fails, cfg["min_value"], cfg["max_value"]
-        )
-        final_sol = run_program(solution_exe, minimized, cfg["timeout_seconds"], cfg["input_format"])
-        final_brute = run_program(brute_exe, minimized, cfg["timeout_seconds"], cfg["input_format"])
-        if not confirmed_difference(
-            lambda: (
-                run_program(solution_exe, minimized, cfg["timeout_seconds"], cfg["input_format"]),
-                run_program(brute_exe, minimized, cfg["timeout_seconds"], cfg["input_format"]),
-            ),
-            cfg["confirmation_runs"], (final_sol, final_brute),
-        ):
-            raise RuntimeError("The minimized discrepancy was not stable enough to save.")
+    outcome = HuntEngine(cfg, run_pair, confirmation_runs=cfg["confirmation_runs"]).run(cfg["iterations"], log_case)
+    if outcome.found:
         counterexample = root / cfg["counterexample"]
         report = root / cfg["report"]
-        counterexample.write_text(encode_input(minimized, cfg["input_format"]), encoding="utf-8")
-        elapsed_ms = (time.perf_counter() - hunt_start) * 1000
+        counterexample.write_text(encode_input(outcome.minimized, cfg["input_format"]), encoding="utf-8")
         write_report(
-            report, cases, minimized, strategy, iteration, final_sol, final_brute,
-            checks, cfg, stats, elapsed_ms,
+            report, outcome.original, outcome.minimized, outcome.strategy,
+            outcome.iteration, outcome.solution, outcome.brute,
+            outcome.minimize_checks, cfg, outcome.stats, outcome.stats.elapsed_ms,
         )
         print(
-            f"[agent] minimized {len(cases)} groups/{sum(map(len, cases))} elements -> "
-            f"{len(minimized)} groups/{sum(map(len, minimized))} elements ({checks} checks)"
+            f"[agent] minimized {len(outcome.original)} groups/{sum(map(len, outcome.original))} elements -> "
+            f"{len(outcome.minimized)} groups/{sum(map(len, outcome.minimized))} elements "
+            f"({outcome.minimize_checks} checks)"
         )
         print(f"[agent] saved {counterexample} and {report}")
         return 1
 
     report = root / cfg["report"]
-    write_no_difference_report(
-        report, cfg, stats, (time.perf_counter() - hunt_start) * 1000
-    )
+    write_no_difference_report(report, cfg, outcome.stats, outcome.stats.elapsed_ms)
     print(f"[agent] no discrepancy found; saved {report}")
     return 0
 
