@@ -17,9 +17,11 @@ jobs:
         with:
           python-version: "3.12"
       - name: Check Python syntax
-        run: python -m py_compile wa_hunter.py server/app.py
+        run: python -m py_compile wa_hunter.py server/app.py server/core.py
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+      - name: Run Web workflow and telemetry regressions
+        run: python -m unittest tests.test_web_workflow tests.test_search_telemetry -v
       - name: Differential test the correct example
         run: python wa_hunter.py
       - name: Find the known multi-group state leak

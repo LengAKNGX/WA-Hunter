@@ -306,10 +306,19 @@ class HuntEngine:
         self,
         iterations: int,
         on_case: Callable[[int, str, list[list[int]], Any, Any, bool], None] | None = None,
+        *,
+        stats: SearchStats | None = None,
     ) -> HuntOutcome:
-        generator = ArrayGenerator(self.config)
-        stats = SearchStats()
+        if stats is None:
+            stats = SearchStats()
         started = time.perf_counter()
+        try:
+            return self._search(iterations, on_case, stats)
+        finally:
+            stats.elapsed_ms = (time.perf_counter() - started) * 1000
+
+    def _search(self, iterations, on_case, stats):
+        generator = ArrayGenerator(self.config)
         unstable = False
 
         def confirm(cases, initial=None):
@@ -320,12 +329,12 @@ class HuntEngine:
         for iteration in range(1, iterations + 1):
             strategy, cases = generator.next_batch()
             solution, brute = self.runner(cases)
+            stats.record(strategy, cases, solution, brute)
             if _status(brute) != "ok":
                 raise OracleFailure(iteration, _status(brute))
             observed = self.compare(solution, brute)
             failed = observed and confirm(cases, (solution, brute))
             unstable |= observed and not failed
-            stats.record(strategy, cases, solution, brute)
             generator.feedback(strategy, observed or _status(solution) != "ok")
             if on_case:
                 on_case(iteration, strategy, cases, solution, brute, failed)
@@ -344,7 +353,6 @@ class HuntEngine:
             final_pair = self.runner(minimized)
             if not confirm(minimized, final_pair):
                 raise UnstableDifference("The minimized discrepancy was not stable enough to save.")
-            stats.elapsed_ms = (time.perf_counter() - started) * 1000
             return HuntOutcome(
                 found=True,
                 stats=stats,
@@ -359,5 +367,4 @@ class HuntEngine:
 
         if unstable:
             raise UnstableDifference("Observed discrepancies could not be reproduced reliably.")
-        stats.elapsed_ms = (time.perf_counter() - started) * 1000
         return HuntOutcome(found=False, stats=stats)

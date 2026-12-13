@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import re
 import secrets
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from dataclasses import asdict
 from http import cookies
 from urllib.error import HTTPError, URLError
 from pathlib import Path
@@ -22,11 +24,11 @@ from wsgiref.simple_server import WSGIServer, WSGIRequestHandler, make_server
 
 try:
     from .core import (
-        ArrayGenerator, HuntEngine, OracleFailure, UnstableDifference, encode_input,
+        ArrayGenerator, HuntEngine, OracleFailure, SearchStats, UnstableDifference, encode_input,
     )
 except ImportError:  # Production executes app.py directly with core.py beside it.
     from core import (
-        ArrayGenerator, HuntEngine, OracleFailure, UnstableDifference, encode_input,
+        ArrayGenerator, HuntEngine, OracleFailure, SearchStats, UnstableDifference, encode_input,
     )
 
 BASE = Path(__file__).resolve().parent
@@ -115,6 +117,7 @@ def init_db():
             "max_t": "INTEGER NOT NULL DEFAULT 1",
             "constraint_min_t": "INTEGER",
             "constraint_max_t": "INTEGER",
+            "search_stats": "TEXT",
         }
         for name, definition in migrations.items():
             if name not in columns:
@@ -413,6 +416,13 @@ def run_pair(work, cases, case_format):
     return run_one(work, "solution", input_bytes), run_one(work, "brute", input_bytes)
 
 
+def fail_hunt(hunt_id, detail, stats=None):
+    with db() as c:
+        c.execute("UPDATE hunts SET status='failed',detail=?,search_stats=?,updated_at=? WHERE id=?",
+                  (detail[:4000], json.dumps(asdict(stats)) if stats is not None else None,
+                   int(time.time()), hunt_id))
+
+
 def process_hunt(hunt_id):
     with db() as c:
         row = c.execute("SELECT * FROM hunts WHERE id=?", (hunt_id,)).fetchone()
@@ -428,56 +438,74 @@ def process_hunt(hunt_id):
             confirmation_runs=CONFIRMATION_RUNS,
             max_minimize_checks=MAX_MINIMIZE_CHECKS,
         )
+        stats = SearchStats()
         try:
-            outcome = engine.run(row["iterations"])
+            outcome = engine.run(row["iterations"], stats=stats)
         except OracleFailure as exc:
-            raise RuntimeError(
+            fail_hunt(
+                hunt_id,
                 f"Oracle 在第 {exc.iteration} 轮运行失败（{exc.status}）；"
-                "请缩小范围或修复 Oracle"
-            ) from exc
-        except UnstableDifference as exc:
-            raise RuntimeError("差异未能稳定复现，任务已停止交付") from exc
+                "请缩小范围或修复 Oracle",
+                stats,
+            )
+            return
+        except UnstableDifference:
+            fail_hunt(hunt_id, "差异未能稳定复现，任务已停止交付", stats)
+            return
+        except Exception as exc:
+            fail_hunt(hunt_id, str(exc), stats)
+            return
+        search_stats = json.dumps(asdict(outcome.stats))
         if outcome.found:
             with db() as c:
                 c.execute("""UPDATE hunts SET status='found',strategy=?,found_iteration=?,
                     original_case=?,counterexample=?,solution_status=?,brute_status=?,
-                    solution_output=?,brute_output=?,detail=?,minimize_checks=?,updated_at=? WHERE id=?""",
+                    solution_output=?,brute_output=?,detail=?,minimize_checks=?,search_stats=?,updated_at=? WHERE id=?""",
                     (outcome.strategy, outcome.iteration, batch_text(outcome.original, row["case_format"]),
                      batch_text(outcome.minimized, row["case_format"]), outcome.solution["status"],
                      outcome.brute["status"], outcome.solution["output"][:4000],
                      outcome.brute["output"][:4000],
                      f"从 {len(outcome.original)} 组/{sum(map(len, outcome.original))} 个元素"
                      f"缩减到 {len(outcome.minimized)} 组/{sum(map(len, outcome.minimized))} 个元素",
-                     outcome.minimize_checks, int(time.time()), hunt_id))
+                     outcome.minimize_checks, search_stats, int(time.time()), hunt_id))
             return
     with db() as c:
-        c.execute("UPDATE hunts SET status='not_found',detail=?,updated_at=? WHERE id=?",
-                  (f"在 {row['iterations']} 轮测试中未发现差异；这不代表程序一定正确。", int(time.time()), hunt_id))
+        c.execute("UPDATE hunts SET status='not_found',detail=?,search_stats=?,updated_at=? WHERE id=?",
+                  (f"在 {outcome.stats.cases} 轮测试中未发现差异；这不代表程序一定正确。",
+                   search_stats, int(time.time()), hunt_id))
+
+
+def process_next_job():
+    """Claim and execute one queued job. Return whether a job was claimed."""
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute("""SELECT id,status FROM hunts WHERE status IN ('oracle_queued','queued')
+            ORDER BY CASE status WHEN 'oracle_queued' THEN 0 ELSE 1 END,id LIMIT 1""").fetchone()
+        if not row:
+            return False
+        hunt_id = row["id"]
+        is_oracle = row["status"] == "oracle_queued"
+        next_status = "oracle_running" if is_oracle else "running"
+        detail = "正在生成并验证 AI Oracle" if is_oracle else "正在编译并搜索反例"
+        c.execute("UPDATE hunts SET status=?,detail=?,updated_at=? WHERE id=?",
+                  (next_status, detail, int(time.time()), hunt_id))
+    try:
+        if is_oracle:
+            process_oracle(hunt_id)
+        else:
+            process_hunt(hunt_id)
+    except Exception as exc:
+        fail_hunt(hunt_id, str(exc))
+    return True
 
 
 def worker_loop():
     while True:
-        hunt_id = None
         try:
-            with db() as c:
-                c.execute("BEGIN IMMEDIATE")
-                row = c.execute("SELECT id,status FROM hunts WHERE status IN ('oracle_queued','queued') ORDER BY CASE status WHEN 'oracle_queued' THEN 0 ELSE 1 END,id LIMIT 1").fetchone()
-                if row:
-                    hunt_id = row["id"]
-                    next_status = "oracle_running" if row["status"] == "oracle_queued" else "running"
-                    detail = "正在生成并验证 AI Oracle" if next_status == "oracle_running" else "正在编译并搜索反例"
-                    c.execute("UPDATE hunts SET status=?,detail=?,updated_at=? WHERE id=?", (next_status, detail, int(time.time()), hunt_id))
-            if hunt_id:
-                try:
-                    if next_status == "oracle_running":
-                        process_oracle(hunt_id)
-                    else:
-                        process_hunt(hunt_id)
-                except Exception as exc:
-                    with db() as c:
-                        c.execute("UPDATE hunts SET status='failed',detail=?,updated_at=? WHERE id=?", (str(exc)[:4000], int(time.time()), hunt_id))
+            if process_next_job():
                 continue
         except Exception:
+            logging.exception("Unable to process hunt queue")
             time.sleep(1)
         WAKE.wait(POLL_SECONDS)
         WAKE.clear()
@@ -498,9 +526,26 @@ def owned_hunt(hunt_id, user):
         return c.execute("SELECT h.*,u.username FROM hunts h JOIN users u ON u.id=h.user_id WHERE h.id=? AND (h.user_id=? OR ?=1)", (hunt_id, user["id"], user["is_admin"])).fetchone()
 
 
+def search_summary(row):
+    if not row["search_stats"]:
+        return []
+    stats = json.loads(row["search_stats"])
+    strategies = "、".join(f"{name} {count} 轮" for name, count in stats["strategy_counts"].items())
+    return [
+        f"{stats['cases']} 轮 · {stats['groups']} 组 · {stats['total_elements']} 个元素",
+        f"搜索耗时 {stats['elapsed_ms'] / 1000:.3f} 秒（含复验与缩减）",
+        f"策略分布：{strategies or '无'}",
+    ]
+
+
 def report_for(row):
+    search_items = search_summary(row)
+    coverage = ""
+    if search_items:
+        coverage = "\n## 实际测试\n\n" + "".join(f"- {item}\n" for item in search_items)
+        coverage += "\n轮数、组数和元素数只统计搜索阶段生成的输入，复验与缩减不重复计数。\n"
     if row["status"] != "found":
-        return f"# WA Hunter Report\n\nStatus: {status_label(row['status'])}\n\n{row['detail']}\n"
+        return f"# WA Hunter Report\n\nStatus: {status_label(row['status'])}\n\n{row['detail']}\n{coverage}"
     return f"""# WA Hunter Report
 
 ## Result
@@ -528,7 +573,7 @@ Counterexample found on iteration **{row['found_iteration']}** using strategy **
 - Input format: {row['case_format']}
 - t range: [{row['min_t']}, {row['max_t']}]
 - n range: [{row['min_n']}, {row['max_n']}]
-
+{coverage}
 Testing cannot prove a program correct.
 """
 
@@ -762,7 +807,15 @@ def app(env, start):
         limits = authoritative_constraints(row)
         _, budget_note = budget_recommendation(row["max_t"], row["max_n"], row["iterations"])
         legal_range = f'''<p><strong>题目合法范围：</strong>t ∈ [{limits['min_t']},{limits['max_t']}] · n ∈ [{limits['min_n']},{limits['max_n']}] · value ∈ [{limits['min_value']},{limits['max_value']}]</p>''' if row["input_mode"] == "ai" else ''
-        body = f'''<div class="card"><h1>Hunt #{row['id']} · {esc(row['title'])}</h1><h2 class="{cls}">{esc(status_label(row['status']))}</h2><p>{esc(row['detail'])}</p>{legal_range}<div class="recommendation">{esc(budget_note)}</div><p class="muted">实际测试：{row['iterations']} 轮 · seed {row['seed']} · 格式 {row['case_format']} · t ∈ [{row['min_t']},{row['max_t']}] · n ∈ [{row['min_n']},{row['max_n']}] · value ∈ [{row['min_value']},{row['max_value']}]</p>{submission}{oracle}{extra}<p>¥1 交付状态：<strong>{esc(payment_state(row))}</strong></p></div>'''
+        search_items = search_summary(row)
+        coverage = ""
+        if search_items:
+            items_html = "".join(f"<li>{esc(item)}</li>" for item in search_items)
+            coverage = (f'<h3>实际测试</h3><ul>{items_html}</ul>'
+                        '<p class="muted">轮数、组数和元素数只统计搜索阶段生成的输入，复验与缩减不重复计数。</p>')
+        elif row["status"] in ("found", "not_found", "failed", "invalid"):
+            coverage = '<p class="muted">本任务没有实际搜索统计记录。</p>'
+        body = f'''<div class="card"><h1>Hunt #{row['id']} · {esc(row['title'])}</h1><h2 class="{cls}">{esc(status_label(row['status']))}</h2><p>{esc(row['detail'])}</p>{legal_range}<div class="recommendation">{esc(budget_note)}</div><p class="muted">计划测试：最多 {row['iterations']} 轮 · seed {row['seed']} · 格式 {row['case_format']} · t ∈ [{row['min_t']},{row['max_t']}] · n ∈ [{row['min_n']},{row['max_n']}] · value ∈ [{row['min_value']},{row['max_value']}]</p>{coverage}{submission}{oracle}{extra}<p>¥1 交付状态：<strong>{esc(payment_state(row))}</strong></p></div>'''
         return response(start, page(f"Hunt #{row['id']}", body, user, 3 if row["status"] in ("oracle_queued", "oracle_running", "queued", "running") else None))
     match = re.fullmatch(r"/hunt/(\d+)/payment-qr/(wechat|alipay)", path)
     if match and method == "GET":
