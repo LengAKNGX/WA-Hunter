@@ -341,9 +341,19 @@ class HuntEngine:
             if not failed:
                 continue
 
+            failure_statuses = (_status(solution), _status(brute))
+
+            def preserves_failure(candidate, initial=None):
+                return confirmed_difference(
+                    lambda: self.runner(candidate), self.confirmation_runs, initial,
+                    compare=lambda a, b: (
+                        (_status(a), _status(b)) == failure_statuses and self.compare(a, b)
+                    ),
+                )
+
             minimized, checks = minimize_batch(
                 cases,
-                confirm,
+                preserves_failure,
                 self.config["min_value"],
                 self.config["max_value"],
                 min_t=generator.min_t,
@@ -351,7 +361,7 @@ class HuntEngine:
                 max_checks=self.max_minimize_checks,
             )
             final_pair = self.runner(minimized)
-            if not confirm(minimized, final_pair):
+            if not preserves_failure(minimized, final_pair):
                 raise UnstableDifference("The minimized discrepancy was not stable enough to save.")
             return HuntOutcome(
                 found=True,
